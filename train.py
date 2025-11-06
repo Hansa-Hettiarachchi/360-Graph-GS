@@ -163,7 +163,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
                 print("\n[ITER {}] Saving Gaussians".format(iteration))
                 scene.save(iteration)
 
-            # Densification
+            # Densification OCTREE Pruning
             if iteration < opt.densify_until_iter:
                 # Keep track of max radii in image-space for pruning
                 gaussians.max_radii2D[visibility_filter] = torch.max(gaussians.max_radii2D[visibility_filter], radii[visibility_filter])
@@ -254,8 +254,8 @@ if __name__ == "__main__":
     parser.add_argument('--port', type=int, default=6009)
     parser.add_argument('--debug_from', type=int, default=-1)
     parser.add_argument('--detect_anomaly', action='store_true', default=False)
-    parser.add_argument("--test_iterations", nargs="+", type=int, default=[3_000,7_000,10_000,15_000,20_000, 30_000])
-    parser.add_argument("--save_iterations", nargs="+", type=int, default=[7_000, 30_000])
+    parser.add_argument("--test_iterations", nargs="+", type=int, default=[7_000, 10_000,15_000,20_000, 30_000, 40_000,50_000, 60_000, 70_000, 80_000, 90_000, 100_000, 120_000, 150_000, 180_000 ,200_000])
+    parser.add_argument("--save_iterations", nargs="+", type=int, default=[7_000, 10_000,15_000,20_000,30_000, 40_000,50_000, 60_000, 70_000, 80_000, 90_000, 100_000, 120_000, 150_000, 180_000 ,200_000])
     parser.add_argument("--quiet", action="store_true")
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default = None)
@@ -298,8 +298,10 @@ if __name__ == "__main__":
 
     if args.use_dynamic_sampling:
         enable_dynamic_sampling = True
+        print("Dynamic sampling enabled in the if block")
     else:
         enable_dynamic_sampling = False
+        print("Dynamic sampling disabled in the if block")
     # Start GUI server, configure and run training
     network_gui.init(args.ip, args.port)
     torch.autograd.set_detect_anomaly(args.detect_anomaly)
@@ -310,3 +312,4 @@ if __name__ == "__main__":
 
     # All done
     print("\nTraining complete.")
+

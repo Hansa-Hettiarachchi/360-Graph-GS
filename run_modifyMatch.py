@@ -4,6 +4,7 @@ import shutil
 import subprocess
 from match_script import generate_match_pairs
 from read_coarse_cam.waymo_read_cam import merge_save_waymo
+from colmap_to_opencv_json import colmap_to_opencv_json, create_graph_from_poses
 import datetime
 
 
@@ -11,6 +12,7 @@ def check_ba(dataset_dir, exp_name):
     exp_dir = os.path.join(dataset_dir, exp_name)
     input_dir = os.path.join(dataset_dir, 'input')
     ba_dir = os.path.join(exp_dir, 'images')
+    #ba_dir = os.path.join(exp_dir, 'distorted/sparse/0')
     generated_num = len(os.listdir(ba_dir))
     input_num = len(os.listdir(input_dir))
     if_pass = True
@@ -32,12 +34,15 @@ parser.add_argument("--dataset_type", default="ready", type=str)
 parser.add_argument("--match_mode", default='E', type=str)
 # O_neighbor, O_neighborJump, O_jump (these 3 modes have no cam) | C (just concentric match)
 #      | Q (quadrant filter + concentric match) | E (exhaustive) | T (vocab tree)
-parser.add_argument("--arg_r", default=5, type=int)
-parser.add_argument("--arg_k", default=10, type=int)
-parser.add_argument("--arg_w", default=1, type=int)
+parser.add_argument("--arg_r", default=5, type=int) #5
+parser.add_argument("--arg_k", default=10, type=int) #10
+parser.add_argument("--arg_w", default=1, type=int) #1
 parser.add_argument("--arg_s", default=False, type=bool)  # strict mode of Q
 parser.add_argument("--threads", default=32, type=int)
 parser.add_argument("--gpu_id", default=0, type=int)
+parser.add_argument("--create_opencv_json", action='store_true', help="Create camera_info_opencv.json from COLMAP output")
+parser.add_argument("--create_graph", action='store_true', help="Create graph using CNNP and QF from camera poses")
+parser.add_argument("--graph_match_mode", default='C', choices=['C', 'Q'], help="Graph matching mode: C=concentric, Q=quadrant+concentric")
 
 waymo_frame = [0, 50]
 args = parser.parse_args()
@@ -61,6 +66,7 @@ if __name__ == "__main__":
         'C': f'concentric_{args.arg_r}_{args.arg_k}_{args.arg_w}',
         'Q': f'Q_concentric_{args.arg_r}_{args.arg_k}_{args.arg_w}_{strict_mode}'
     }
+    print(f'[{datetime.datetime.now()}] match mode: {match_mode}, exp name: {exp_name_dir[match_mode]}')
     before_source_path = args.source_path
     if args.dataset_type == "waymo":  # save ['camera_FRONT', 'camera_FRONT_LEFT', 'camera_FRONT_RIGHT'] to $s$/input
         before_source_path = merge_save_waymo(before_source_path)
@@ -102,7 +108,7 @@ if __name__ == "__main__":
     image_path = os.path.join(before_source_path, 'input')
 
     ## Feature extraction
-    print('feature extracting')
+    print(f'[{datetime.datetime.now()}] feature extracting')
     feat_extracton_cmd = colmap_command + " feature_extractor " \
                                           "--database_path " + os.path.join(exp_path, "distorted/database.db") + " \
         --image_path " + image_path + " \
@@ -114,7 +120,7 @@ if __name__ == "__main__":
         subprocess.run(feat_extracton_cmd, stdout=f, stderr=subprocess.STDOUT, shell=True)
 
     ## Feature matching
-    print('feature matching')
+    print(f'[{datetime.datetime.now()}] feature matching')
     if exp_name == 'exhaustive':
         print('use exhaustive matching')
         feat_matching_cmd = colmap_command + " exhaustive_matcher \
@@ -137,13 +143,13 @@ if __name__ == "__main__":
         with open(os.path.join(exp_path, 'match_log.txt'), 'w') as f:
             subprocess.run(feat_matching_cmd, stdout=f, stderr=subprocess.STDOUT, shell=True)
     else:
-        print(f'use modified matching, match_mode {match_mode}')
+        print(f'[{datetime.datetime.now()}] use modified matching, match_mode {match_mode}')
         match_file_path = generate_match_pairs(image_path, match_mode,
                                                arg_list=[args.arg_r, args.arg_k, args.arg_w, args.arg_s],
                                                dataset_path=before_source_path,
                                                exp_name=exp_name, dataset_type=args.dataset_type,
                                                waymo_frame=waymo_frame)
-        print(f'match pairs file done, start matching')
+        print(f' [{datetime.datetime.now()}]match pairs file done, start matching')
         feat_matching_cmd = colmap_command + " matches_importer \
                     --database_path " + os.path.join(exp_path, "distorted/database.db") + " \
                     --match_list_path " + match_file_path + " --match_type pairs" + " \
@@ -155,7 +161,7 @@ if __name__ == "__main__":
     ### Bundle adjustment
     # The default Mapper tolerance is unnecessarily large,
     # decreasing it speeds up bundle adjustment steps.
-    print('BA ing')
+    print(f'[{datetime.datetime.now()}] BA ing')
     mapper_cmd = (colmap_command + " mapper \
         --database_path " + os.path.join(exp_path, "distorted/database.db") + " \
         --image_path " + image_path + " \
@@ -166,10 +172,10 @@ if __name__ == "__main__":
                   " --Mapper.ba_global_images_ratio=2.1" +
                   " --Mapper.ba_global_points_ratio=2.1" +
                   " --Mapper.ba_global_images_freq=1000" +
-                  " --Mapper.abs_pose_max_error=12" +  # 12
-                  " --Mapper.abs_pose_min_num_inliers=6" +  # 30
-                  " --Mapper.abs_pose_min_inlier_ratio=0.05" +  # 0.25
-                  " --Mapper.max_reg_trials=3" +  # 3
+                  " --Mapper.abs_pose_max_error=12" +  # Relaxed from 12 to 24
+                  " --Mapper.abs_pose_min_num_inliers=15" +  # Relaxed from 30 to 15
+                  " --Mapper.abs_pose_min_inlier_ratio=0.15" +  # Relaxed from 0.25 to 0.15
+                  " --Mapper.max_reg_trials=5" +  # Increased from 3 to 5
                   f" --Mapper.num_threads={threads}" +
                   " --Mapper.multiple_models=0")
     with open(os.path.join(exp_path, 'BA_log.txt'), 'w') as f:
@@ -177,7 +183,7 @@ if __name__ == "__main__":
 
     ### Image undistortion
     ## We need to undistort our images into ideal pinhole intrinsics.
-    print('undistore ing')
+    print(f'[{datetime.datetime.now()}] undistore ing')
     img_undist_cmd = (colmap_command + " image_undistorter \
         --image_path " + image_path + " \
         --input_path " + os.path.join(exp_path, "distorted/sparse/0") + " \
@@ -197,7 +203,31 @@ if __name__ == "__main__":
         destination_file = os.path.join(exp_path, "sparse", "0", file)
         shutil.move(source_file, destination_file)
 
-    print('check ba ing')
+    ### Create camera_info_opencv.json from COLMAP output
+    if args.create_opencv_json:
+        print(f'[{datetime.datetime.now()}] Creating camera_info_opencv.json from COLMAP output')
+        colmap_sparse_path = os.path.join(exp_path, "sparse/0")
+        opencv_json_path = os.path.join(exp_path, "camera_info_opencv.json")
+        
+        try:
+            colmap_to_opencv_json(colmap_sparse_path, opencv_json_path, image_path)
+            print(f'Successfully created camera_info_opencv.json at: {opencv_json_path}')
+            
+            ### Create graph using CNNP and QF
+            if args.create_graph:
+                print(f'[{datetime.datetime.now()}] Creating graph using {args.graph_match_mode} matching mode')
+                graph_pairs_path = create_graph_from_poses(
+                    opencv_json_path, 
+                    exp_path, 
+                    args.graph_match_mode,
+                    [args.arg_r, args.arg_k, args.arg_w, args.arg_s]
+                )
+                print(f'Graph pairs created at: {graph_pairs_path}')
+                
+        except Exception as e:
+            print(f'[WARNING] Failed to create camera_info_opencv.json or graph: {e}')
+    
+    print(f'[{datetime.datetime.now()}] check ba ing')
     if_pass = True
     try:
         if_pass=check_ba(dataset_dir=before_source_path, exp_name=exp_name)

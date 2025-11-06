@@ -17,6 +17,7 @@ class CameraInfo(NamedTuple):
     R: np.array
     T: np.array
     D: np.array
+    P_c2w: np.array
     FovY: np.array
     FovX: np.array
     # image: np.array
@@ -46,8 +47,9 @@ def readCoarsecamJson(dataset_path):
         R = cam.P_c2w[:3, :3] 
         T = cam.P_c2w[:3, 3].reshape(1, 3)
         D = cam.P_c2w[:3, 2].reshape(1, 3)
+        P_c2w = cam.P_c2w
         # 获取图片路径的格式后缀
         image_format = os.path.splitext(cam.image_path)[1]  # 例如 .jpg
-        cam_info=CameraInfo(uid=ind, R=R, T=T, D=D, FovY=cam.FovY, FovX=cam.FovX, image_path=os.path.join(dataset_path,"input",cam.image_name, image_format), image_name=(cam.image_name + image_format), width=cam.width, height=cam.height, camera_id=None, new_name=(cam.image_name + image_format))
+        cam_info=CameraInfo(uid=ind, R=R, T=T, D=D, P_c2w=P_c2w, FovY=cam.FovY, FovX=cam.FovX, image_path=os.path.join(dataset_path,"input",cam.image_name + image_format), image_name=(cam.image_name + image_format), width=cam.width, height=cam.height, camera_id=None, new_name=(cam.image_name + image_format))
         cam_infos.append(cam_info)
     return cam_infos

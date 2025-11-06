@@ -1,11 +1,14 @@
 import os
 import numpy as np
+import struct
+from collections import defaultdict
 from scipy.spatial import cKDTree
 from read_coarse_cam.waymo_read_cam import readWaymoSceneInfo
 from read_coarse_cam.json_read_cam import readCoarsecamJson
 from VisAnything.coordEngine.util_camera import visAnyCameraList, visAnyCamera
 import networkx as nx
 import json
+
 def generate_match_pairs(image_path, match_mode, arg_list, dataset_path, exp_name, dataset_type, waymo_frame=None):
     """
     :param dataset_type:
@@ -19,19 +22,7 @@ def generate_match_pairs(image_path, match_mode, arg_list, dataset_path, exp_nam
     :return:
     """
     match_file_path = os.path.join(dataset_path, exp_name, f'pairs_{exp_name}.txt')
-    if dataset_type == 'waymo':
-        if match_mode in ['O_neighbor', 'O_neighborJump', 'O_jump']:
-            print(f'Original Match: {match_file_path}')
-            original_match(image_path, match_mode, arg_list, match_file_path)
-        else:
-            waymo_match(match_mode, arg_list, dataset_path, match_file_path)
-    elif dataset_type == 'waymo-f':
-        if match_mode in ['O_neighbor', 'O_neighborJump', 'O_jump']:
-            print(f'Original Match: {match_file_path}')
-            original_match(image_path, match_mode, arg_list, match_file_path)
-        else:
-            waymo_match(match_mode, arg_list, dataset_path, match_file_path, waymo_frame)
-    elif dataset_type == 'ready':  # no coarse camera can be used
+    if dataset_type == 'ready':  # no coarse camera can be used
         if match_mode in ['C','Q']:
             print(f'Match mode: {match_mode}, saving results to {match_file_path}')
             CQ_match(match_mode, arg_list, dataset_path, match_file_path)
@@ -43,42 +34,6 @@ def generate_match_pairs(image_path, match_mode, arg_list, dataset_path, exp_nam
 
     return match_file_path
 
-
-def waymo_match(match_mode, arg_list, dataset_path, output_folder, waymo_frame=None):
-    log_path = output_folder[:-4] + '_log.txt'
-    if waymo_frame is not None:
-        cam_infos = readWaymoSceneInfo(dataset_path, waymo_frame)
-    else:
-        cam_infos = readWaymoSceneInfo(dataset_path)
-    print("Concentric_matching...")
-    match_pairs = concentric_match(cam_infos, r=arg_list[0], k=arg_list[1], w=arg_list[2])
-    print(f'concentric pairs num: {len(match_pairs)}')
-    intersection = []
-    if match_mode == 'Q':
-        print("quadrant_matching...")
-        match_paris_filter = quadrant_filter_match(cam_infos, s=arg_list[3])
-        print(f'quadrant pairs num: {len(match_paris_filter)}')
-        print("quadrant_filtering")
-        intersection = [x for x in match_pairs if x in match_paris_filter]
-    elif match_mode == 'C':
-        intersection = match_pairs
-    print(f'intersection nums: {len(intersection)}')
-    img_nums = len(cam_infos)
-    dense_pairs = img_nums * (img_nums - 1) / 2
-    print(f'img nums/dense pairs: {img_nums}/{dense_pairs}')
-    with open(output_folder, 'w') as f:
-        for item in intersection:
-            f.write(item[0] + ' ' + item[1] + '\n')
-    all_m, unique_m = remove_duplication(input_file=output_folder, output_file=output_folder)
-    with open(log_path, 'w') as f:
-        f.write(f'concentric pairs num: {len(match_pairs)}\n')
-        if match_mode == "Q":
-            f.write(f'quadrant pairs num: {len(match_paris_filter)}\n')
-        f.write(f'intersection nums: {len(intersection)}\n')
-        f.write(f'img nums/dense pairs: {img_nums}/{dense_pairs}\n')
-        f.write(f'all pairs/unique pairs: {all_m}/{unique_m}\n')
-    return output_folder
-
 def CQ_match(match_mode, arg_list, dataset_path, output_folder, waymo_frame=None):
     log_path = output_folder[:-4] + '_log.txt'
     graph_path = output_folder[:-4] + '_graphinfo.json'
@@ -87,34 +42,84 @@ def CQ_match(match_mode, arg_list, dataset_path, output_folder, waymo_frame=None
     print("Concentric_matching...")
     match_pairs, match_pairs_obj, match_pairs_C_obj = concentric_match(cam_infos, r=arg_list[0], k=arg_list[1], w=arg_list[2])
     print(f'concentric pairs num: {len(match_pairs)}')
+    
     intersection = []
     intersection_obj = []
+    quadrant_filtered_pairs = []
+    colmap_filtered_pairs = []
+    
     if match_mode == 'Q':
-        print("quadrant_matching...")
-        match_pairs_filter, match_pairs_filter_obj  = quadrant_filter_match(cam_infos, s=arg_list[3])
+        # Step 1: Apply loose mode quadrant filtering
+        print("Quadrant filtering (loose mode)...")
+        match_pairs_filter, match_pairs_filter_obj = quadrant_filter_match(cam_infos, s=False)  # s=False for loose mode
         print(f'quadrant pairs num: {len(match_pairs_filter)}')
-        print("quadrant_filtering")
-        # match_pairs_filter=match_pairs_filter[:1000]
-        # match_pairs_filter_obj=match_pairs_filter_obj[:1000]
-        intersection = [x for x in match_pairs if x in match_pairs_filter]
-        intersection_obj = [x_obj for x, x_obj in zip(match_pairs, match_pairs_obj) if x in intersection]
-        intersection+=[[pair[0].new_name, pair[1].new_name] for pair in match_pairs_C_obj]
-        intersection_obj+=match_pairs_C_obj
+        
+        # Step 2: Get intersection of concentric and quadrant filtered pairs
+        print("Getting intersection of concentric and quadrant pairs...")
+        quadrant_filtered_pairs = [x for x in match_pairs if x in match_pairs_filter]
+        quadrant_filtered_obj = [x_obj for x, x_obj in zip(match_pairs, match_pairs_obj) if x in quadrant_filtered_pairs]
+        print(f'quadrant filtered intersection: {len(quadrant_filtered_pairs)}')
+        
+        # Step 3: Apply quadrant-wise COLMAP filtering
+        print("COLMAP-based quadrant-wise filtering...")
+        # Set up COLMAP sparse directory path
+        colmap_base_path = os.path.dirname(dataset_path)
+        
+        # Try different possible COLMAP sparse directory locations
+        possible_sparse_dirs = [
+            os.path.join(colmap_base_path, "exhaustive", "sparse", "0"),
+            os.path.join(colmap_base_path, "exhaustive", "sparse"),
+            os.path.join(colmap_base_path, "sparse", "0"),
+            os.path.join(colmap_base_path, "sparse")
+        ]
+        
+        sparse_dir = None
+        for dir_path in possible_sparse_dirs:
+            # Check for both .txt and .bin formats
+            if (os.path.exists(os.path.join(dir_path, "images.txt")) or 
+                os.path.exists(os.path.join(dir_path, "images.bin"))):
+                sparse_dir = dir_path
+                break
+        
+        if sparse_dir is None:
+            print("Warning: COLMAP sparse directory not found, using quadrant filtered pairs")
+            colmap_filtered_pairs = quadrant_filtered_pairs
+            intersection_obj = quadrant_filtered_obj
+        else:
+            # Apply quadrant-wise COLMAP filtering to quadrant filtered pairs
+            colmap_filtered_pairs = quadrant_wise_colmap_filter_pairs(quadrant_filtered_pairs, cam_infos, sparse_dir)
+            intersection_obj = [x_obj for x, x_obj in zip(quadrant_filtered_pairs, quadrant_filtered_obj) 
+                              if x in colmap_filtered_pairs]
+        
+        print(f'COLMAP quadrant-wise filtered pairs num: {len(colmap_filtered_pairs)}')
+        
+        # Final intersection: COLMAP filtered pairs + consecutive pairs
+        intersection = colmap_filtered_pairs
+        intersection += [[pair[0].new_name, pair[1].new_name] for pair in match_pairs_C_obj]
+        intersection_obj += match_pairs_C_obj
+        
     elif match_mode == 'C':
         intersection = match_pairs
-    print(f'intersection nums: {len(intersection)}')
+        intersection_obj = match_pairs_obj
+    
+    print(f'final intersection nums: {len(intersection)}')
     img_nums = len(cam_infos)
     dense_pairs = img_nums * (img_nums - 1) / 2
     print(f'img nums/dense pairs: {img_nums}/{dense_pairs}')
+    
     with open(output_folder, 'w') as f:
         for item in intersection:
             f.write(item[0] + ' ' + item[1] + '\n')
+    
     all_m, unique_m = remove_duplication(input_file=output_folder, output_file=output_folder)
+    
     with open(log_path, 'w') as f:
         f.write(f'concentric pairs num: {len(match_pairs)}\n')
         if match_mode == "Q":
-            f.write(f'quadrant pairs num: {len(match_pairs_filter)}\n')
-        f.write(f'intersection nums: {len(intersection)}\n')
+            f.write(f'quadrant pairs num (loose mode): {len(match_pairs_filter)}\n')
+            f.write(f'quadrant filtered intersection: {len(quadrant_filtered_pairs)}\n')
+            f.write(f'COLMAP quadrant-wise filtered pairs num: {len(colmap_filtered_pairs)}\n')
+        f.write(f'final intersection nums: {len(intersection)}\n')
         f.write(f'img nums/dense pairs: {img_nums}/{dense_pairs}\n')
         f.write(f'all pairs/unique pairs: {all_m}/{unique_m}\n')
 
@@ -130,7 +135,7 @@ def to_graph(cam_info_list, cam_pairs_obj, graph_path, k=0.5):
         p_2=cam_pair[1].T[0]
         d_1=cam_pair[0].D[0]
         d_2=cam_pair[1].D[0]
-        edge_weight=np.exp(-np.linalg.norm(p_1-p_2))/(1-k*np.exp(-np.dot(d_1,d_2)))
+        edge_weight=np.exp(-k*np.linalg.norm(p_1-p_2)) * (1/(np.exp(-2*np.abs(np.dot(d_1,d_2)))) -1)
         edges.append((node1, node2, edge_weight))
     unique_edges=set(edges)
     G=nx.Graph()
@@ -158,19 +163,6 @@ def to_graph(cam_info_list, cam_pairs_obj, graph_path, k=0.5):
         json_file.write(cam_json_data)
         print(f'save coarse caminfo to {cam_path}')
 
-
-
-def original_match(image_path, match_mode, arg_list, output_file):
-    match_fun_dir = {
-        'O_neighbor': neighbor_n_pairs,
-        'O_neighborJump': neighbor_jump_nk_pairs,
-        'O_jump': jump_k_pairs
-    }
-    match_function = match_fun_dir[match_mode]
-    match_function(image_path, n=arg_list[0], k=arg_list[1], output_file=output_file)
-    return output_file
-
-
 def remove_duplication(input_file, output_file):
     # 用于存储图像匹配
     image_matches = set()
@@ -196,59 +188,294 @@ def remove_duplication(input_file, output_file):
 
     return input_lines, len(image_matches)
 
+def read_colmap_binary_images(images_bin_path):
+    """Read COLMAP images.bin file."""
+    name_to_id = {}
+    
+    if not os.path.exists(images_bin_path):
+        return name_to_id
+    
+    with open(images_bin_path, 'rb') as f:
+        num_images = struct.unpack('Q', f.read(8))[0]
+        
+        for _ in range(num_images):
+            image_id = struct.unpack('I', f.read(4))[0]
+            
+            # Skip quaternion (4 doubles) and translation (3 doubles)
+            f.read(7 * 8)
+            
+            # Skip camera_id and name
+            camera_id = struct.unpack('I', f.read(4))[0]
+            
+            # Read image name
+            name_bytes = b''
+            while True:
+                char = f.read(1)
+                if char == b'\0':
+                    break
+                name_bytes += char
+            image_name = name_bytes.decode('utf-8')
+            
+            name_to_id[image_name] = image_id
+            
+            # Skip 2D points
+            num_points = struct.unpack('Q', f.read(8))[0]
+            f.read(num_points * 3 * 8)  # Each point: x, y, point3d_id (3 * 8 bytes)
+    
+    return name_to_id
 
-### original match
-def neighbor_n_pairs(folder_path, n=1, k=-1, output_file='default.txt'):
-    with open(output_file, 'w') as f:
-        for root, dirs, files in os.walk(folder_path):
-            files.sort()
-            for i in range(len(files) - n):
-                for j in range(1, n + 1):
-                    f.write(files[i] + ' ' + files[i + j] + '\n')
-    return output_file
+def read_colmap_binary_points3d(points3d_bin_path):
+    """Read COLMAP points3D.bin file."""
+    image_points = defaultdict(set)
+    
+    if not os.path.exists(points3d_bin_path):
+        return image_points
+    
+    with open(points3d_bin_path, 'rb') as f:
+        num_points = struct.unpack('Q', f.read(8))[0]
+        
+        for _ in range(num_points):
+            point_id = struct.unpack('Q', f.read(8))[0]
+            
+            # Skip XYZ (3 doubles) and RGB (3 bytes) and error (1 double)
+            f.read(3 * 8 + 3 + 8)
+            
+            # Read track
+            track_length = struct.unpack('Q', f.read(8))[0]
+            for _ in range(track_length):
+                image_id = struct.unpack('I', f.read(4))[0]
+                point2d_idx = struct.unpack('I', f.read(4))[0]
+                image_points[image_id].add(point_id)
+    
+    return image_points
 
+def load_colmap_data(sparse_dir):
+    """Load COLMAP data once for multiple queries. Supports both .txt and .bin formats."""
+    
+    # Check for binary files first, then text files
+    images_bin = os.path.join(sparse_dir, "images.bin")
+    points3d_bin = os.path.join(sparse_dir, "points3D.bin")
+    images_txt = os.path.join(sparse_dir, "images.txt")
+    points3d_txt = os.path.join(sparse_dir, "points3D.txt")
+    
+    name_to_id = {}
+    image_points = defaultdict(set)
+    
+    if os.path.exists(images_bin) and os.path.exists(points3d_bin):
+        print("Loading COLMAP binary format...")
+        name_to_id = read_colmap_binary_images(images_bin)
+        image_points = read_colmap_binary_points3d(points3d_bin)
+    elif os.path.exists(images_txt) and os.path.exists(points3d_txt):
+        print("Loading COLMAP text format...")
+        # Parse images.txt
+        with open(images_txt, 'r') as f:
+            lines = f.readlines()
+        
+        i = 0
+        while i < len(lines):
+            line = lines[i].strip()
+            if line.startswith('#') or line == '':
+                i += 1
+                continue
+            
+            parts = line.split()
+            if len(parts) >= 10:
+                try:
+                    image_id = int(parts[0])
+                    filename = parts[-1]
+                    name_to_id[filename] = image_id
+                    i += 2  # Skip next line
+                except ValueError:
+                    i += 1
+            else:
+                i += 1
+        
+        # Parse points3D.txt
+        with open(points3d_txt, 'r') as f:
+            for line in f:
+                if line.startswith('#') or line.strip() == '':
+                    continue
+                
+                parts = line.strip().split()
+                if len(parts) < 8:
+                    continue
+                
+                point_id = int(parts[0])
+                track_data = parts[8:]
+                
+                for i in range(0, len(track_data), 2):
+                    if i + 1 < len(track_data):
+                        try:
+                            image_id = int(track_data[i])
+                            image_points[image_id].add(point_id)
+                        except ValueError:
+                            continue
+    else:
+        print(f"Warning: COLMAP files not found in {sparse_dir}")
+        return {}, defaultdict(set)
+    
+    return name_to_id, image_points
 
-def jump_k_pairs(folder_path, n=-1, k=2, output_file='default.txt'):
-    with open(output_file, 'w') as f:
-        for root, dirs, files in os.walk(folder_path):
-            files.sort()
-            for i in range(len(files)):
-                for j in range(i, len(files)):
-                    if (j - i) % k == 0 and j != i:
-                        f.write(files[i] + ' ' + files[j] + '\n')
-    return output_file
+def get_common_points(image1, image2, name_to_id, image_points):
+    """Get number of common points between two images."""
+    
+    if image1 not in name_to_id or image2 not in name_to_id:
+        return 0
+    
+    id1 = name_to_id[image1]
+    id2 = name_to_id[image2]
+    
+    if id1 not in image_points or id2 not in image_points:
+        return 0
+    
+    return len(image_points[id1] & image_points[id2])
 
+def quadrant_wise_colmap_filter_pairs(pairs, cam_infos, sparse_dir):
+    """
+    Filter pairs based on COLMAP similarity within each position quadrant group.
+    
+    Args:
+        pairs: List of image pairs [(img1, img2), ...]
+        cam_infos: List of camera info objects
+        sparse_dir: Path to COLMAP sparse reconstruction directory
+        
+    Returns:
+        List of filtered pairs that pass quadrant-wise similarity filtering
+    """
+    print(f"Loading COLMAP data from {sparse_dir}...")
+    name_to_id, image_points = load_colmap_data(sparse_dir)
+    
+    if not name_to_id:
+        print("No COLMAP data found, returning all pairs")
+        return pairs
+    
+    # Create mapping from image name to camera info
+    name_to_cam = {cam.new_name: cam for cam in cam_infos}
+    
+    # Group pairs by position quadrant
+    quadrant_groups = defaultdict(list)
+    pair_quadrants = {}
+    
+    for pair in pairs:
+        if isinstance(pair, list):
+            img1_name, img2_name = pair[0], pair[1]
+        else:
+            img1_name, img2_name = pair
+            
+        # Find corresponding camera objects
+        if img1_name in name_to_cam and img2_name in name_to_cam:
+            cam_i = name_to_cam[img1_name]
+            cam_j = name_to_cam[img2_name]
+            
+            # Calculate position quadrant for this pair
+            pos_i = cam_i.T[0]
+            pos_j = cam_j.T[0]
+            dir_i = cam_i.D[0]
+            dir_j = cam_j.D[0]
+            pos_quadrant, dir_quadrant = cal_embedding(pos_i, pos_j, dir_i, dir_j, cam_i.P_c2w, cam_j.P_c2w)
+            
+            # Group by position quadrant
+            quadrant_groups[pos_quadrant].append(pair)
+            pair_quadrants[tuple(pair) if isinstance(pair, list) else pair] = pos_quadrant
+    
+    print(f"Grouped pairs into {len(quadrant_groups)} position quadrants")
+    for q_id, q_pairs in quadrant_groups.items():
+        print(f"  Position quadrant {q_id}: {len(q_pairs)} pairs")
+    
+    # Apply COLMAP filtering within each quadrant group
+    all_filtered_pairs = []
+    quadrant_stats = {}
+    
+    for pos_quadrant, quadrant_pairs in quadrant_groups.items():
+        if len(quadrant_pairs) == 0:
+            continue
+            
+        print(f"\nFiltering position quadrant {pos_quadrant} ({len(quadrant_pairs)} pairs)...")
+        
+        # Calculate common points for all pairs in this quadrant
+        pair_points_map = {}
+        common_points_list = []
+        
+        for pair in quadrant_pairs:
+            if isinstance(pair, list):
+                img1_name, img2_name = pair[0], pair[1]
+                pair_key = (img1_name, img2_name)
+            else:
+                img1_name, img2_name = pair
+                pair_key = pair
+                
+            common_points = get_common_points(img1_name, img2_name, name_to_id, image_points)
+            pair_points_map[pair_key] = common_points
+            common_points_list.append(common_points)
+        
+        if not common_points_list:
+            continue
+            
+        # Calculate statistics for this quadrant
+        common_points_array = np.array(common_points_list)
+        mean_points = np.mean(common_points_array)
+        median_points = np.median(common_points_array)
+        std_points = np.std(common_points_array)
+        
+        # IQR-based lower-tail outlier detection
+        # Remove pairs with significantly fewer common points (lower outliers only)
+        Q1 = np.percentile(common_points_array, 25)
+        Q3 = np.percentile(common_points_array, 75)
+        IQR = Q3 - Q1
+        
+        # Calculate lower outlier threshold (keep all high values, remove low outliers)
+        lower_outlier_threshold = Q1 - (1.5 * IQR)
 
-def neighbor_jump_nk_pairs(folder_path, n=1, k=2, output_file='default.txt'):
-    matching_pairs = []
-    matching_pairs_set = set()
-    for root, dirs, files in os.walk(folder_path):
-        files.sort()
-        for i in range(len(files)):
-            for j in range(1, n + 1):
-                if i + j < len(files):
-                    pair = (files[i], files[i + j])
-                    if pair not in matching_pairs_set:
-                        matching_pairs.append(pair)
-                        matching_pairs_set.add(pair)
-            for j in range(i, len(files)):
-                if (j - i) % k == 0 and j != i:
-                    pair = (files[i], files[j])
-                    if pair not in matching_pairs_set:
-                        matching_pairs.append(pair)
-                        matching_pairs_set.add(pair)
+        # Ensure minimum threshold of at least 4 common points
+        final_threshold = max(4, lower_outlier_threshold)
+        
+        print(f"  Quadrant {pos_quadrant} IQR stats: Q1={Q1:.1f}, Q3={Q3:.1f}, IQR={IQR:.1f}")
+        print(f"  Lower outlier threshold: {final_threshold:.1f} (removes pairs significantly below Q1)")
+        
+        # Filter pairs in this quadrant
+        quadrant_filtered_pairs = []
+        for pair in quadrant_pairs:
+            if isinstance(pair, list):
+                pair_key = (pair[0], pair[1])
+            else:
+                pair_key = pair
+                
+            if pair_points_map[pair_key] >= final_threshold:
+                quadrant_filtered_pairs.append(pair)
+        
+        # Store statistics
+        quadrant_stats[pos_quadrant] = {
+            'total_pairs': len(quadrant_pairs),
+            'filtered_pairs': len(quadrant_filtered_pairs),
+            'mean_points': mean_points,
+            'median_points': median_points,
+            'std_points': std_points,
+            'threshold': final_threshold,
+            'retention_rate': len(quadrant_filtered_pairs) / len(quadrant_pairs) * 100
+        }
+        
+        all_filtered_pairs.extend(quadrant_filtered_pairs)
+        
+        print(f"  Quadrant {pos_quadrant}: {len(quadrant_filtered_pairs)}/{len(quadrant_pairs)} pairs kept "
+              f"(mean: {mean_points:.1f}, threshold: {final_threshold:.1f})")
+    
+    # Print overall statistics
+    total_input_pairs = len(pairs)
+    total_output_pairs = len(all_filtered_pairs)
+    overall_retention = total_output_pairs / total_input_pairs * 100 if total_input_pairs > 0 else 0
+    
+    print(f"\nQuadrant-wise COLMAP filtering summary:")
+    print(f"  Total input pairs: {total_input_pairs}")
+    print(f"  Total output pairs: {total_output_pairs}")
+    print(f"  Overall retention rate: {overall_retention:.1f}%")
+    
+    for q_id, stats in quadrant_stats.items():
+        print(f"  Quadrant {q_id}: {stats['filtered_pairs']}/{stats['total_pairs']} "
+              f"({stats['retention_rate']:.1f}% retention)")
+    
+    return all_filtered_pairs
 
-    with open(output_file, 'w') as f:
-        for pair in matching_pairs:
-            f.write(pair[0] + ' ' + pair[1] + '\n')
-
-    return output_file
-
-    # return [cam_1.uid, cam_2.uid, cam_1.camera_id, cam_2.camera_id, cam_1.image_name, cam_2.image_name]
-    # return [cam_1.uid, cam_2.uid]
-
-
-### first step: filter based on quadrant
+### Second step: filter based on quadrant
 def quadrant_filter_match(cam_info_list, s=False):
     match_pairs = []
     for i in range(len(cam_info_list)):
@@ -259,7 +486,7 @@ def quadrant_filter_match(cam_info_list, s=False):
             pos_j = cam_j.T[0]
             dir_i = cam_i.D[0]
             dir_j = cam_j.D[0]
-            pos_quadrant, dir_quadrant = cal_embedding(pos_i, pos_j, dir_i, dir_j)
+            pos_quadrant, dir_quadrant = cal_embedding(pos_i, pos_j, dir_i, dir_j, cam_i.P_c2w, cam_j.P_c2w)
             if pd_match(pos_quadrant, dir_quadrant, s):
                 match_pairs.append(get_match_info(cam_i, cam_j))
                 # print([cam_i.uid, cam_j.uid])
@@ -311,9 +538,15 @@ def pos_emb2quadrant(pos_emb):
     return quadrant_list[pos_emb]
 
 
-def cal_embedding(pos_i, pos_j, dir_i, dir_j):
-    delta_pos = pos_j - pos_i
-    bi_vector = np.where(delta_pos > 0, 1, 0)
+def cal_embedding(pos_i, pos_j, dir_i, dir_j, P_c2w_i=None, P_c2w_j=None):
+    #delta_pos = pos_j - pos_i
+
+    P_w2c_i = np.linalg.inv(P_c2w_i)
+    Pj_in_ci = P_w2c_i @ P_c2w_j
+
+    Tj_in_ci = Pj_in_ci[:3, 3] 
+
+    bi_vector = np.where(Tj_in_ci > 0, 1, 0)
     bi_vector_str = np.array2string(bi_vector, separator='')[1:-1].replace(' ', '').replace('\n', '')
 
     position_embedding = int(bi_vector_str, 2)
@@ -338,7 +571,7 @@ def cal_embedding(pos_i, pos_j, dir_i, dir_j):
     return position_q, direction_q
 
 
-### second step: concentric distance match
+### First step: concentric distance match
 def concentric_match(cam_info_list, r, k, w):
     cam_num = len(cam_info_list)
     match_pairs = []
@@ -368,36 +601,3 @@ def concentric_match(cam_info_list, r, k, w):
 
 if __name__ == "__main__":
     remove_duplication(input_file='test_pairs.txt', output_file='test_pairs2.txt')
-    # pass
-    # fun_list = [{'name': "neighbor", 'fun': neighbor_n_pairs},
-    #             {'name': "jump", 'fun': jump_k_pairs},
-    #             {'name': "neighbor_jump", 'fun': neighbor_jump_nk_pairs}]
-    #
-    # folder_path = 'origin_images'
-    # image_path = os.path.join(folder_path, 'input')
-    # n = 5
-    # k = 10
-    # for fun in fun_list:
-    #     fun_name = fun['name']
-    #     function = fun['fun']
-    #     if fun_name == 'neighbor':
-    #         output_file = os.path.join(folder_path, fun_name + f'_{n}_pairs.txt')
-    #     elif fun_name == 'jump':
-    #         output_file = os.path.join(folder_path, fun_name + f'_{k}_pairs.txt')
-    #     elif fun_name == 'neighbor_jump':
-    #         output_file = os.path.join(folder_path, fun_name + f'_{n}_{k}_pairs.txt')
-    #     function(image_path, n, k, output_file)
-    # pos_1 = [0, 1, 0]
-    # pos_2 = [2, 1, -1]
-    # dir_1 = [1, 4.3, -2]
-    # dir_2 = [1, 4.5, -1]
-    # pos_1_np = np.array(pos_1)
-    # pos_2_np = np.array(pos_2)
-    # dir_1_np = np.array(dir_1)
-    # dir_2_np = np.array(dir_2)
-    # cal_embedding(pos_1_np, pos_2_np, dir_1_np, dir_2_np)
-    # in_arr = np.array([1.2, 3, -4, 3.4, -0.4])
-    # ret = np.where(in_arr > 0, 1, 0)
-    # ret_str = np.array2string(ret, separator='')[1:-1].replace(' ', '').replace('\n', '')
-    # print(ret)
-    # print(ret_str)
