@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-GraphGS Automation Pipeline
+GraphGS Automation Pipeline for Nerf 360 dataset
 Automated training, rendering, and evaluation pipeline for GraphGS experiments.
 
 This script automates the complete pipeline:
