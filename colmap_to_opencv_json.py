@@ -310,7 +310,7 @@ def colmap_to_opencv_json(colmap_path, output_path, images_dir):
     return output_path
 
 
-def create_graph_from_poses(camera_info_json_path, exp_path, match_mode='C', arg_list=[5, 10, 1, False]):
+def create_graph_from_poses(camera_info_json_path, exp_path, match_mode='C', arg_list=[5, 30, False]):
     """
     Create graph using CNNP and QF from camera poses in camera_info_opencv.json
     
@@ -318,7 +318,7 @@ def create_graph_from_poses(camera_info_json_path, exp_path, match_mode='C', arg
         camera_info_json_path: Path to camera_info_opencv.json
         exp_path: Experiment path where to save graph files
         match_mode: 'C' for concentric, 'Q' for quadrant filter + concentric
-        arg_list: [r=neighbor radius, k=jump num, w=concentric width, s=strict for quadrant filter]
+        arg_list: [r=max Neighbor distance, k=Number of wedges, s=strict for quadrant filter]
     """
     from match_script import CQ_match
     
@@ -344,9 +344,9 @@ if __name__ == "__main__":
     parser.add_argument("--images_dir", required=True, help="Path to images directory")
     parser.add_argument("--create_graph", action="store_true", help="Also create graph using CNNP/QF")
     parser.add_argument("--match_mode", default="C", choices=["C", "Q"], help="Graph matching mode")
-    parser.add_argument("--arg_r", default=5, type=int, help="Neighbor radius")
-    parser.add_argument("--arg_k", default=10, type=int, help="Jump number")
-    parser.add_argument("--arg_w", default=1, type=int, help="Concentric width")
+    parser.add_argument("--arg_r", default=5, type=int, help="max Neighbor distance")
+    parser.add_argument("--arg_k", default=30, type=int, help="Number of wedges")
+    # parser.add_argument("--arg_w", default=1, type=int, help="Concentric width")
     parser.add_argument("--arg_s", action="store_true", help="Strict mode for quadrant filter")
     
     args = parser.parse_args()
@@ -361,5 +361,5 @@ if __name__ == "__main__":
             json_path, 
             exp_path, 
             args.match_mode, 
-            [args.arg_r, args.arg_k, args.arg_w, args.arg_s]
+            [args.arg_r, args.arg_k, args.arg_s]
         )

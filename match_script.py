@@ -3,6 +3,7 @@ import numpy as np
 import struct
 from collections import defaultdict
 from scipy.spatial import cKDTree
+from sklearn.decomposition import PCA
 from read_coarse_cam.waymo_read_cam import readWaymoSceneInfo
 from read_coarse_cam.json_read_cam import readCoarsecamJson
 from VisAnything.coordEngine.util_camera import visAnyCameraList, visAnyCamera
@@ -39,9 +40,9 @@ def CQ_match(match_mode, arg_list, dataset_path, output_folder, waymo_frame=None
     graph_path = output_folder[:-4] + '_graphinfo.json'
     cam_infos = readCoarsecamJson(dataset_path)
     
-    print("Concentric_matching...")
-    match_pairs, match_pairs_obj, match_pairs_C_obj = concentric_match(cam_infos, r=arg_list[0], k=arg_list[1], w=arg_list[2])
-    print(f'concentric pairs num: {len(match_pairs)}')
+    print("Spherical Wedge Matching...")
+    match_pairs, match_pairs_obj, match_pairs_C_obj = concentric_match(cam_infos, r=arg_list[0], k=arg_list[1])
+    print(f'matched pairs num: {len(match_pairs)}')
     
     intersection = []
     intersection_obj = []
@@ -125,6 +126,10 @@ def CQ_match(match_mode, arg_list, dataset_path, output_folder, waymo_frame=None
 
     to_graph(cam_infos, intersection_obj, graph_path)
     return output_folder
+
+
+def original_match(image_path, match_mode, arg_list, match_file_path):
+    print("Original matching ERROR IN GRAPHGS")
 
 def to_graph(cam_info_list, cam_pairs_obj, graph_path, k=0.5):
     edges=[]
@@ -571,31 +576,209 @@ def cal_embedding(pos_i, pos_j, dir_i, dir_j, P_c2w_i=None, P_c2w_j=None):
     return position_q, direction_q
 
 
-### First step: concentric distance match
-def concentric_match(cam_info_list, r, k, w):
-    cam_num = len(cam_info_list)
+### Wedge-based matching helper functions (from generate_camera_pairs.py)
+def compute_object_center_from_cameras(camera_positions):
+    """Compute object center as centroid of camera positions."""
+    return np.mean(camera_positions, axis=0)
+
+
+def compute_equatorial_plane(camera_positions, object_center):
+    """Compute the equatorial plane from camera positions using PCA."""
+    centered_cameras = camera_positions - object_center
+    
+    pca = PCA(n_components=3)
+    pca.fit(centered_cameras)
+    
+    normal = pca.components_[2]
+    if normal[2] < 0:
+        normal = -normal
+    
+    basis_u = pca.components_[0]
+    basis_v = pca.components_[1]
+    
+    basis_u = basis_u / np.linalg.norm(basis_u)
+    basis_v = basis_v / np.linalg.norm(basis_v)
+    
+    basis_v = basis_v - np.dot(basis_v, basis_u) * basis_u
+    basis_v = basis_v / np.linalg.norm(basis_v)
+    
+    return {
+        'normal': normal,
+        'basis_u': basis_u,
+        'basis_v': basis_v,
+        'center': object_center
+    }
+
+
+def project_to_equatorial_plane(camera_positions, equatorial_plane):
+    """Project camera positions onto the equatorial plane."""
+    centered = camera_positions - equatorial_plane['center']
+    normal = equatorial_plane['normal']
+    projections_3d = centered - np.outer(np.dot(centered, normal), normal)
+    
+    u = np.dot(projections_3d, equatorial_plane['basis_u'])
+    v = np.dot(projections_3d, equatorial_plane['basis_v'])
+    
+    return np.column_stack([u, v])
+
+
+def compute_azimuth_in_equatorial_plane(camera_positions, equatorial_plane):
+    """Compute azimuth angles from camera positions projected onto equatorial plane."""
+    projected_2d = project_to_equatorial_plane(camera_positions, equatorial_plane)
+    
+    u = projected_2d[:, 0]
+    v = projected_2d[:, 1]
+    azimuth_rad = np.arctan2(v, u)
+    azimuth_deg = np.degrees(azimuth_rad)
+    
+    azimuth_deg = np.where(azimuth_deg < 0, azimuth_deg + 360, azimuth_deg)
+    
+    return azimuth_deg
+
+
+def detect_edge_cameras(azimuth, num_wedges=20, threshold_degrees=2.0):
+    """Detect cameras that are near wedge boundaries."""
+    wedge_size = 360.0 / num_wedges
+    edge_mask = np.zeros(len(azimuth), dtype=bool)
+    
+    for i in range(num_wedges):
+        boundary_angle = i * wedge_size
+        distances = np.minimum(
+            np.abs(azimuth - boundary_angle),
+            np.abs(azimuth - boundary_angle + 360),
+            np.abs(azimuth - boundary_angle - 360)
+        )
+        edge_mask |= distances < threshold_degrees
+    
+    return edge_mask
+
+
+def assign_edge_camera_by_neighbors(camera_idx, camera_positions, wedge_assignments, num_neighbors=5):
+    """Assign an edge camera to a wedge based on its spatial neighbors."""
+    distances = np.linalg.norm(camera_positions - camera_positions[camera_idx], axis=1)
+    neighbor_indices = np.argsort(distances)[1:num_neighbors+1]
+    neighbor_wedges = wedge_assignments[neighbor_indices]
+    unique_wedges, counts = np.unique(neighbor_wedges, return_counts=True)
+    return unique_wedges[np.argmax(counts)]
+
+
+def assign_wedges(azimuth, num_wedges=30, camera_positions=None, edge_threshold=2.0, use_spatial_neighbors=True):
+    """Assign cameras to wedges based on azimuth angles, with edge handling."""
+    wedge_size = 360.0 / num_wedges
+    
+    wedge_ids = np.floor(azimuth / wedge_size).astype(int)
+    wedge_ids = np.where(wedge_ids >= num_wedges, 0, wedge_ids)
+    
+    edge_mask = detect_edge_cameras(azimuth, num_wedges, edge_threshold)
+    num_edge_cameras = np.sum(edge_mask)
+    
+    if use_spatial_neighbors and camera_positions is not None and num_edge_cameras > 0:
+        edge_indices = np.where(edge_mask)[0]
+        for edge_idx in edge_indices:
+            wedge_ids[edge_idx] = assign_edge_camera_by_neighbors(
+                edge_idx, camera_positions, wedge_ids
+            )
+    
+    return {
+        'wedge_assignments': wedge_ids,
+        'edge_cameras': edge_mask,
+        'num_edge_cameras': num_edge_cameras
+    }
+
+
+def compute_wedge_distance(wedge_i, wedge_j, num_wedges):
+    """Compute circular wedge distance between two cameras."""
+    diff = abs(wedge_i - wedge_j)
+    return min(diff, num_wedges - diff)
+
+
+def compute_neighbor_weight(wedge_distance, max_distance=5):
+    """Compute weight using raised-cosine formula."""
+    if wedge_distance > max_distance:
+        return 0.0
+    weight = (1.0 + np.cos(np.pi * wedge_distance / max_distance)) / 2.0
+    return weight
+
+
+### First step: wedge-based matching (replaces concentric_match)
+def concentric_match(cam_info_list, r, k):
+    """
+    Wedge-based camera matching using equatorial plane projection.
+    
+    Args:
+        cam_info_list: List of CameraInfo objects
+        r: Maximum wedge distance for neighbors (maps to max_distance)
+        k: Number of wedges (maps to num_wedges, or use default if k < 10)
+        w: Consecutive pair width (unused in wedge-based approach, kept for compatibility)
+    
+    Returns:
+        match_pairs_name: List of [name1, name2] pairs
+        match_pairs: List of [cam_obj1, cam_obj2] pairs (all pairs)
+        match_pairs_C: List of [cam_obj1, cam_obj2] pairs (consecutive pairs, wedge distance=1)
+    """
+    if len(cam_info_list) < 2:
+        return [], [], []
+    
+    # Extract camera positions from cam_info_list
+    camera_positions = np.array([cam.T[0] for cam in cam_info_list])
+    image_names = [cam.new_name for cam in cam_info_list]
+    
+    # Map parameters: 
+    # - If k >= 10, treat it as num_wedges, otherwise use default 30
+    # - r maps to max_distance (wedge distance threshold)
+    num_wedges = k 
+    max_distance = r 
+    
+    print(f"Wedge-based matching: {len(cam_info_list)} cameras, {num_wedges} wedges, max_distance={max_distance}")
+    
+    # Compute object center
+    object_center = compute_object_center_from_cameras(camera_positions)
+    
+    # Compute equatorial plane using PCA
+    equatorial_plane = compute_equatorial_plane(camera_positions, object_center)
+    
+    # Compute azimuth angles
+    azimuth = compute_azimuth_in_equatorial_plane(camera_positions, equatorial_plane)
+    
+    # Assign cameras to wedges
+    centered_cameras = camera_positions - object_center
+    wedge_result = assign_wedges(
+        azimuth,
+        num_wedges=num_wedges,
+        camera_positions=centered_cameras,
+        edge_threshold=2.0,
+        use_spatial_neighbors=True
+    )
+    wedge_assignments = wedge_result['wedge_assignments']
+    
+    if wedge_result['num_edge_cameras'] > 0:
+        print(f"  Detected {wedge_result['num_edge_cameras']} edge cameras (reassigned based on spatial neighbors)")
+    
+    # Generate all neighbor pairs based on wedge distance
     match_pairs = []
     match_pairs_C = []
-    all_coords = cam_info_list[0].T
-    for i in range(1, cam_num):
-        all_coords = np.vstack([all_coords, cam_info_list[i].T])
-    kdtree = cKDTree(all_coords)
-
-    for c_ind, cam in enumerate(cam_info_list):
-        query_point = cam.T[0]
-        distances, indices = kdtree.query(query_point, k=cam_num)
-        if c_ind>=1:
-            match_pairs.append(get_match_info(cam, cam_info_list[c_ind-1]))
-            match_pairs_C.append(get_match_info(cam, cam_info_list[c_ind-1]))
-        for j in range(1, r + 1):
-            match_pairs.append(get_match_info(cam, cam_info_list[indices[j]]))
-        for j in range(r + 1, len(indices)):
-            if (j - r) % k == 0:
-                for jj in range(w):
-                    if (jj + j) < len(indices):
-                        match_pairs.append(get_match_info(cam, cam_info_list[indices[jj + j]]))
-    match_pairs_name=[[pair[0].new_name, pair[1].new_name] for pair in match_pairs]
-
+    
+    num_cameras = len(cam_info_list)
+    for i in range(num_cameras):
+        for j in range(i + 1, num_cameras):
+            wedge_i = wedge_assignments[i]
+            wedge_j = wedge_assignments[j]
+            distance = compute_wedge_distance(wedge_i, wedge_j, num_wedges)
+            weight = compute_neighbor_weight(distance, max_distance)
+            
+            if weight > 0.0:
+                pair_obj = get_match_info(cam_info_list[i], cam_info_list[j])
+                match_pairs.append(pair_obj)
+                
+                # Consecutive pairs: wedge distance = 1 (closest neighbors)
+                if distance == 1:
+                    match_pairs_C.append(pair_obj)
+    
+    # Convert to name pairs
+    match_pairs_name = [[pair[0].new_name, pair[1].new_name] for pair in match_pairs]
+    
+    print(f"Generated {len(match_pairs)} total pairs, {len(match_pairs_C)} consecutive pairs (wedge distance=1)")
+    
     return match_pairs_name, match_pairs, match_pairs_C
 
 

@@ -1,7 +1,7 @@
 import os
 import torch
 from random import randint
-from utils.loss_utils import l1_loss, ssim, compute_multiview_consistency_loss
+from utils.loss_utils import l1_loss, ssim, compute_multiview_consistency_loss, charbonnier_loss
 from gaussian_renderer import render, network_gui
 import sys
 from scene import Scene, GaussianModel
@@ -35,7 +35,11 @@ def get_mulitview_node(image_name):
     return image_name  # Return the original name if no number is found
 
 
-def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, use_consistency=True, consistency_weight=0.05, lambda_dynamic_sampling=0.045, importance_threshold_low=1, node_importance=None, enable_dynamic_sampling=False):
+def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoint_iterations, checkpoint, debug_from, use_consistency=True, consistency_weight="0.08", lambda_dynamic_sampling="0.025", importance_threshold_low="0.75", node_importance=None, enable_dynamic_sampling=False):
+    print(f"lambda_dynamic_sampling: {lambda_dynamic_sampling}")
+    print(f"importance_threshold_low: {importance_threshold_low}")
+    print(f"consistency_weight: {consistency_weight}")
+    
     first_iter = 0
     tb_writer = prepare_output_and_logger(dataset)
     gaussians = GaussianModel(dataset.sh_degree)
@@ -58,6 +62,8 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
 
     images_dict = {}
     view_dict = {}
+
+
     
     for iteration in range(first_iter, opt.iterations + 1):        
         if network_gui.conn == None:
@@ -94,6 +100,7 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
         sampling_weight = 1.0
 
         if enable_dynamic_sampling and node_importance[0]:
+            
             if image_name in node_importance[0]:
                 importance = node_importance[0][image_name]['combined']
                 if importance/lambda_dynamic_sampling >= 1:
@@ -134,12 +141,12 @@ def training(dataset, opt, pipe, testing_iterations, saving_iterations, checkpoi
             )
             
             gt_image = viewpoint_cam.original_image.cuda()
-            Ll1 = l1_loss(image, gt_image)
+            Ll1 = charbonnier_loss(image, gt_image)
             loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image)) + consistency_loss.mean() * consistency_weight
         else:
             # Loss
             gt_image = viewpoint_cam.original_image.cuda()
-            Ll1 = l1_loss(image, gt_image)
+            Ll1 = charbonnier_loss(image, gt_image)
             loss = (1.0 - opt.lambda_dssim) * Ll1 + opt.lambda_dssim * (1.0 - ssim(image, gt_image))
 
         loss.backward()
@@ -260,9 +267,9 @@ if __name__ == "__main__":
     parser.add_argument("--checkpoint_iterations", nargs="+", type=int, default=[])
     parser.add_argument("--start_checkpoint", type=str, default = None)
     parser.add_argument("--use_consistency", type=bool, default=True, help="Whether to use multi-view consistency loss")
-    parser.add_argument("--consistency_weight", type=float, default=0.05, help="Weight for multi-view consistency loss")
-    parser.add_argument("--lambda_dynamic_sampling", type=float, default=0.045, help="Importance adjus rate")
-    parser.add_argument("--importance_threshold_low", type=float, default=0.7, help="Low importance threshold")
+    parser.add_argument("--consistency_weight", type=float, help="Weight for multi-view consistency loss")
+    parser.add_argument("--lambda_dynamic_sampling", type=float,  help="Importance adjus rate") #default=0.045
+    parser.add_argument("--importance_threshold_low", type=float,  help="Low importance threshold") #best 0.75
     parser.add_argument("--use_dynamic_sampling", type=bool, default=True, help="Whether to use dynamic sampling")
     args = parser.parse_args(sys.argv[1:])
     args.save_iterations.append(args.iterations)

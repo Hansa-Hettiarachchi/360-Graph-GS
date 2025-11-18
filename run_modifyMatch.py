@@ -35,14 +35,14 @@ parser.add_argument("--match_mode", default='E', type=str)
 # O_neighbor, O_neighborJump, O_jump (these 3 modes have no cam) | C (just concentric match)
 #      | Q (quadrant filter + concentric match) | E (exhaustive) | T (vocab tree)
 parser.add_argument("--arg_r", default=5, type=int) #5
-parser.add_argument("--arg_k", default=10, type=int) #10
-parser.add_argument("--arg_w", default=1, type=int) #1
+parser.add_argument("--arg_k", default=30, type=int) #10
+# parser.add_argument("--arg_w", default=1, type=int) #1
 parser.add_argument("--arg_s", default=False, type=bool)  # strict mode of Q
 parser.add_argument("--threads", default=32, type=int)
 parser.add_argument("--gpu_id", default=0, type=int)
 parser.add_argument("--create_opencv_json", action='store_true', help="Create camera_info_opencv.json from COLMAP output")
 parser.add_argument("--create_graph", action='store_true', help="Create graph using CNNP and QF from camera poses")
-parser.add_argument("--graph_match_mode", default='C', choices=['C', 'Q'], help="Graph matching mode: C=concentric, Q=quadrant+concentric")
+parser.add_argument("--graph_match_mode", default='Q', choices=['C', 'Q'], help="Graph matching mode: C=concentric, Q=quadrant+concentric")
 
 waymo_frame = [0, 50]
 args = parser.parse_args()
@@ -63,8 +63,8 @@ if __name__ == "__main__":
         'O_neighbor': f'O_neighbor_{args.arg_r}',
         'O_neighborJump': f'O_neighborJump_{args.arg_r}_{args.arg_k}',
         'O_jump': f'O_jump_{args.arg_k}',
-        'C': f'concentric_{args.arg_r}_{args.arg_k}_{args.arg_w}',
-        'Q': f'Q_concentric_{args.arg_r}_{args.arg_k}_{args.arg_w}_{strict_mode}'
+        'C': f'concentric_{args.arg_r}_{args.arg_k}',
+        'Q': f'Q_concentric_{args.arg_r}_{args.arg_k}_{strict_mode}'
     }
     print(f'[{datetime.datetime.now()}] match mode: {match_mode}, exp name: {exp_name_dir[match_mode]}')
     before_source_path = args.source_path
@@ -145,7 +145,7 @@ if __name__ == "__main__":
     else:
         print(f'[{datetime.datetime.now()}] use modified matching, match_mode {match_mode}')
         match_file_path = generate_match_pairs(image_path, match_mode,
-                                               arg_list=[args.arg_r, args.arg_k, args.arg_w, args.arg_s],
+                                               arg_list=[args.arg_r, args.arg_k, args.arg_s],
                                                dataset_path=before_source_path,
                                                exp_name=exp_name, dataset_type=args.dataset_type,
                                                waymo_frame=waymo_frame)
@@ -220,7 +220,7 @@ if __name__ == "__main__":
                     opencv_json_path, 
                     exp_path, 
                     args.graph_match_mode,
-                    [args.arg_r, args.arg_k, args.arg_w, args.arg_s]
+                    [args.arg_r, args.arg_k, args.arg_s]
                 )
                 print(f'Graph pairs created at: {graph_pairs_path}')
                 

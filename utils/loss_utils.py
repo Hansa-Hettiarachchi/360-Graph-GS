@@ -25,6 +25,20 @@ def l1_loss(network_output, gt):
 def l2_loss(network_output, gt):
     return ((network_output - gt) ** 2).mean()
 
+def charbonnier_loss(network_output, gt, epsilon=0.001):
+    """
+    Charbonnier loss (smooth L1 variant) - more robust to outliers than L1
+    Formula: sqrt((x)^2 + epsilon^2) - epsilon
+    Args:
+        network_output: predicted values
+        gt: ground truth values
+        epsilon: smoothing parameter (default: 0.001)
+    Returns:
+        Charbonnier loss value
+    """
+    diff = network_output - gt
+    return torch.sqrt(diff * diff + epsilon * epsilon).mean()
+
 def gaussian(window_size, sigma):
     gauss = torch.Tensor([exp(-(x - window_size // 2) ** 2 / float(2 * sigma ** 2)) for x in range(window_size)])
     return gauss / gauss.sum()
@@ -344,7 +358,7 @@ def compute_multiview_consistency_loss(current_image, last_image, last_view, cur
             mask = mask1 * mask2
             
             # Compute consistency loss
-            consistency_loss = l1_loss(current_image, warped_img) * mask
+            consistency_loss = charbonnier_loss(current_image, warped_img) * mask
             
             return consistency_loss, mask
         except Exception as e:

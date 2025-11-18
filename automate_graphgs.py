@@ -42,13 +42,13 @@ DEFAULT_SCENES = discover_scenes(Path("./dataset"))
 
 DEFAULT_CONFIG = {
     "iteration": 30000,
-    "model_prefix": "GraphGS_",
+    "model_prefix": "360_GraphGS_",
     "output_dir": Path("./output"),
     "data_dir": Path("./dataset"),
     "consolidated_dir": Path("./output/consolidated_metrics"),
-    "consistency_weight": 0.05,
-    "lambda_dynamic": 0.045,
-    "importance_threshold": 1.0,
+    "consistency_weight": 0.08,
+    "lambda_dynamic": 0.025,  
+    "importance_threshold": 0.75,  
 }
 
 def log(msg: str) -> None:
@@ -90,7 +90,7 @@ def get_scene_data_path(scene: str) -> Path:
     exhaustive_path = DEFAULT_CONFIG["data_dir"] / scene / "exhaustive"
     if exhaustive_path.exists():
         return exhaustive_path
-    return DEFAULT_CONFIG["data_dir"] / scene / "images_4"
+    return DEFAULT_CONFIG["data_dir"] / scene / "input"
 
 def run_graph_matching(scene: str, args) -> None:
     """Run graph-based matching preprocessing if enabled"""
@@ -148,23 +148,16 @@ def train_scene(scene: str, args) -> None:
         args.python_bin, "train.py",
         "-s", str(scene_path),
         "-m", str(model_path),
-        "--checkpoint_iterations", "10000", "20000", "30000",
+        # "--checkpoint_iterations", "10000", "20000", "30000",
         "--use_consistency", "True",
         "--use_dynamic_sampling", "True",
         "--iteration", str(args.iteration),
         "--eval"
     ]
     
-    # Add consistency parameters if enabled
-    if args.use_consistency:
-        cmd.extend(["--use_consistency", "True"])
-        cmd.extend(["--consistency_weight", str(args.consistency_weight)])
-    
-    # Add dynamic sampling parameters if enabled
-    if args.enable_dynamic_sampling:
-        cmd.extend(["--enable_dynamic_sampling", "True"])
-        cmd.extend(["--lambda_dynamic_sampling", str(args.lambda_dynamic)])
-        cmd.extend(["--importance_threshold_low", str(args.importance_threshold)])
+    cmd.extend(["--consistency_weight", str(args.consistency_weight)])
+    cmd.extend(["--lambda_dynamic_sampling", str(args.lambda_dynamic)])
+    cmd.extend(["--importance_threshold_low", str(args.importance_threshold)])
     
     # Add other training parameters
     if args.white_background:
